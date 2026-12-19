@@ -10,7 +10,12 @@ Behaviour per event (spec: DISPATCH-V2-SPEC.md §P1.4):
   PostToolUse       immediate unread → additionalContext (full text first time,
                     one-line reminder afterwards)
   Stop              presence=turn_end; unread medium+ → block with summary;
-                    open task and no report this turn → block ("report first");
+                    open task whose state CHANGED since the seat's last report
+                    (a task added, closed, re-statused or acked) and no report
+                    this turn → block ("report first"); an unchanged open task
+                    no longer forces a [STATE] report every turn (T-20261219-09;
+                    a silent idle stall is caught by dispatch-idle-watchdog).
+                    DISPATCH_STOP_REPORT=every restores the old every-turn rule.
                     stop_hook_active=true → always allow
   Notification      idle_prompt → presence=idle
   SessionEnd        presence=offline
@@ -147,6 +152,66 @@ def immediate_text(d, full_ids):
     return "\n".join(lines)
 
 
+# ── Stop: report only on a change (T-20261219-09) ──────────────────────
+# Per HANDLE (not per session: a /clear or a fresh session must not re-demand
+# a report): the open-task signature as of the seat's last report.
+
+def _report_path(handle):
+    return os.path.join(STATE_DIR, "%s.report-sig.json" % handle)
+
+
+def task_sig(d):
+    return sorted("%s:%s:%s" % (t["id"], t.get("status"), "acked" if t.get("acked_at") else "-")
+                  for t in d.get("open_tasks") or [])
+
+
+def _load_report(handle):
+    try:
+        with open(_report_path(handle), encoding="utf-8") as f:
+            r = json.load(f)
+        return r if isinstance(r, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def note_report(handle, d, force=False):
+    """Record the current task signature when the seat reported since we last looked (or on first sight)."""
+    rec = _load_report(handle)
+    if not force and rec is not None and rec.get("last_report_at") == d.get("last_report_at") and not d.get("reported_since"):
+        return rec
+    rec = {"last_report_at": d.get("last_report_at"), "sig": task_sig(d), "at": time.time()}
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = _report_path(handle) + ".tmp%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        os.replace(tmp, _report_path(handle))
+    except OSError:
+        pass
+    return rec
+
+
+def task_state_changed(handle, d):
+    if os.environ.get("DISPATCH_STOP_REPORT") == "every":
+        return True
+    rec = _load_report(handle)
+    if rec is None or rec.get("last_report_at") != d.get("last_report_at"):
+        note_report(handle, d, force=True)   # first sight, or a report we have not seen yet: that is the baseline
+        return False
+    return task_sig(d) != rec.get("sig")
+
+
+def task_change_text(handle, d):
+    if os.environ.get("DISPATCH_STOP_REPORT") == "every":
+        return "every-turn rule"
+    old = set((_load_report(handle) or {}).get("sig") or [])
+    new = set(task_sig(d))
+    parts = ["new/changed: " + ", ".join(sorted(new - old))] if new - old else []
+    if old - new:
+        parts.append("gone/was: " + ", ".join(sorted(old - new)))
+    return "; ".join(parts) or "changed"
+
+
 def main():
     event = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
@@ -239,10 +304,13 @@ def main():
         if n_med_plus:
             reason = ("%d unread dispatch message(s) at medium+ priority. Run `%s --priority medium+` first, act on them, "
                       "and report to coord with dispatch-send before stopping.\n%s" % (n_med_plus, RECV_HINT, digest_text(d, handle)))
-        elif d.get("open_tasks") and turn_start and d.get("reported_since") is False:
-            reason = ("You hold %d open dispatch task(s) and have not sent a report this turn. Before stopping, run "
+        elif d.get("open_tasks") and turn_start and d.get("reported_since") is False and task_state_changed(handle, d):
+            reason = ("You hold %d open dispatch task(s), their state changed since your last report (%s), and you have "
+                      "not sent a report this turn. Before stopping, run "
                       "`~/.dispatch/dispatch-send coord --type report --state <done|continuing|waiting|blocked> --re <task id> \"[STATE] what you did + current state\"`.\n%s"
-                      % (len(d["open_tasks"]), digest_text(d, handle)))
+                      % (len(d["open_tasks"]), task_change_text(handle, d), digest_text(d, handle)))
+        else:
+            note_report(handle, d)
         if reason:
             st["blocked_turn"] = turn_start
             save_state(handle, session_id, st)

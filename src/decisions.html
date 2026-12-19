@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dispatch — 待你決定</title>
+<style>
+  :root {
+    --bg:#0a0a0c; --surface:#131318; --surface2:#1a1a22; --border:#25252f;
+    --text:#e8e8ed; --text-dim:#9a9aaa; --text-muted:#5a5a68;
+    --accent:#6e56ff; --accent-glow:rgba(110,86,255,0.15);
+    --green:#34d399; --green-dim:rgba(52,211,153,0.12); --amber:#fbbf24; --amber-dim:rgba(251,191,36,0.12);
+    --red:#f87171; --red-dim:rgba(248,113,113,0.12); --blue:#60a5fa;
+    --radius:8px;
+    --mono:'JetBrains Mono','PingFang TC','Microsoft JhengHei','Heiti TC',monospace;
+    --sans:'DM Sans','PingFang TC','Microsoft JhengHei','Heiti TC',sans-serif;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:var(--bg);color:var(--text);font-family:var(--sans);min-height:100vh}
+  .wrap{max-width:900px;margin:0 auto;padding:20px 16px 60px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-bottom:14px;margin-bottom:16px;border-bottom:1px solid var(--border)}
+  h1{font-family:var(--mono);font-size:18px;font-weight:600}
+  h1 span{color:var(--text-dim);font-weight:300}
+  a{color:var(--blue)}
+  .pill{font-family:var(--mono);font-size:12px;padding:5px 12px;border-radius:20px;background:var(--surface);border:1px solid var(--border);color:var(--text-dim);text-decoration:none;cursor:pointer}
+  .pill.on{border-color:var(--accent);color:var(--text);background:var(--accent-glow)}
+  .bar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+  .empty{color:var(--text-dim);font-size:14px;padding:30px 0;text-align:center}
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin-bottom:14px;scroll-margin-top:12px}
+  .card.urgent{border-color:rgba(248,113,113,.55)}
+  .card.target{box-shadow:0 0 0 2px var(--accent)}
+  .card.done{opacity:.75}
+  .meta{font-family:var(--mono);font-size:12px;color:var(--text-dim);display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .tag{font-family:var(--mono);font-size:11px;padding:1px 8px;border-radius:10px;background:var(--surface2);color:var(--text-dim)}
+  .tag.red{background:var(--red-dim);color:var(--red)} .tag.amber{background:var(--amber-dim);color:var(--amber)} .tag.green{background:var(--green-dim);color:var(--green)}
+  h2{font-size:17px;margin:8px 0 6px;line-height:1.35}
+  .q{white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:1.55;margin-bottom:10px}
+  dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 12px;font-size:13px;line-height:1.5;margin:10px 0}
+  dt{color:var(--text-dim);font-family:var(--mono);font-size:12px;padding-top:1px}
+  dd{white-space:pre-wrap;word-break:break-word}
+  dd.burn{color:var(--red)}
+  .opts{display:flex;flex-direction:column;gap:8px;margin:12px 0}
+  label.opt{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;padding:10px 12px;border:1px solid var(--border);border-radius:6px;background:var(--bg);cursor:pointer}
+  label.opt:hover{border-color:var(--accent)}
+  label.opt input{margin-top:3px}
+  label.opt .lbl{font-weight:600;font-size:14px}
+  label.opt .cons{grid-column:2;font-size:13px;color:var(--text-dim);white-space:pre-wrap;word-break:break-word}
+  label.opt.rec{border-color:rgba(52,211,153,.5)}
+  .rec-badge{font-family:var(--mono);font-size:11px;color:var(--green);margin-left:6px}
+  textarea{width:100%;min-height:70px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:var(--sans);font-size:14px;padding:8px 10px;resize:vertical}
+  .actions{display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font-family:var(--mono);font-size:13px;padding:8px 18px;border-radius:6px;border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer}
+  button:disabled{opacity:.5;cursor:default}
+  .ans{margin-top:10px;padding:10px 12px;border-radius:6px;background:var(--green-dim);font-size:13px;white-space:pre-wrap;word-break:break-word}
+  .ev{font-family:var(--mono);font-size:12px;word-break:break-all}
+  .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--surface2);border:1px solid var(--border);padding:10px 16px;border-radius:6px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw}
+  .toast.show{opacity:1} .toast.err{border-color:var(--red);color:var(--red)}
+  @media (max-width:560px){dl{grid-template-columns:1fr}dt{padding-top:6px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>待你決定 <span>/ decisions</span></h1>
+    <div style="display:flex;gap:8px;align-items:center">
+      <a class="pill" href="/">← 指揮面板</a>
+      <span class="pill" id="me">—</span>
+    </div>
+  </header>
+  <div class="bar" id="filters">
+    <span class="pill on" data-s="open">待決定 <b id="n-open">—</b></span>
+    <span class="pill" data-s="answered">已回覆</span>
+    <span class="pill" data-s="all">全部（近 200）</span>
+  </div>
+  <div id="list"><div class="empty">載入中…</div></div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const $=id=>document.getElementById(id);
+let STATUS='open', ITEMS=[], DIRTY=new Set();
+const STATUS_ZH={open:'待決定',answered:'已回覆',superseded:'已被取代',expired:'已過期（套用預設）',closed:'已關閉'};
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function toast(t,err){const e=$('toast');e.textContent=t;e.className='toast show'+(err?' err':'');clearTimeout(e._h);e._h=setTimeout(()=>e.className='toast',4000);}
+async function j(url,opts){const r=await fetch(url,opts);if(r.status===401){location.href='/login';throw new Error('401');}const b=await r.json().catch(()=>({}));if(!r.ok)throw new Error(b.error||('HTTP '+r.status));return b;}
+function row(k,v,cls){return v?`<dt>${k}</dt><dd${cls?` class="${cls}"`:''}>${esc(v)}</dd>`:'';}
+function evidence(d){
+  if(!d.evidence.length)return '';
+  return `<dt>證據</dt><dd>${d.evidence.map((e,i)=>/^https?:\/\//.test(e)
+    ?`<div class="ev"><a href="${esc(e)}" target="_blank" rel="noopener noreferrer">${esc(e)}</a></div>`
+    :`<div class="ev"><a href="/api/decision-items/${encodeURIComponent(d.id)}/evidence/${i}" target="_blank">${esc(e)}</a></div>`).join('')}</dd>`;
+}
+function statusTag(d){const c={open:'amber',answered:'green'}[d.status]||'';return `<span class="tag ${c}">${STATUS_ZH[d.status]||d.status}</span>`;}
+function card(d){
+  const open=d.status==='open';
+  const opts=d.options.map(o=>`<label class="opt${o.key===d.recommend?' rec':''}"><input type="radio" name="c-${esc(d.id)}" value="${esc(o.key)}"${open?'':' disabled'}${d.answer_choice===o.key?' checked':''}><div class="lbl">${esc(o.key)}. ${esc(o.label)}${o.key===d.recommend?'<span class="rec-badge">★ 建議</span>':''}</div>${o.consequence?`<div class="cons">${esc(o.consequence)}</div>`:''}</label>`).join('');
+  const answer=d.status==='answered'?`<div class="ans"><b>你的回覆</b>（${esc(d.answered_by)} · ${esc(d.answered_at_display)}）${d.answer_choice?`\n選項 ${esc(d.answer_choice)}`:''}${d.answer_text?`\n${esc(d.answer_text)}`:''}</div>`:'';
+  const note=d.status_note?`<div class="meta" style="margin-top:8px">備註：${esc(d.status_note)}</div>`:'';
+  const sup=d.superseded_by?`<div class="meta" style="margin-top:8px">由 <a href="#${esc(d.superseded_by)}">${esc(d.superseded_by)}</a> 取代</div>`:'';
+  return `<div class="card${d.urgent&&open?' urgent':''}${open?'':' done'}" id="${esc(d.id)}">
+    <div class="meta">${statusTag(d)}${d.urgent&&open?'<span class="tag red">急</span>':''}<span>${esc(d.id)}</span>${d.project?`<span class="tag">${esc(d.project)}</span>`:''}<span>提出：${esc(d.raised_by||d.curator)} · ${esc(d.created_at_display)}</span>${d.supersedes?`<span>取代 ${esc(d.supersedes)}</span>`:''}</div>
+    <h2>${esc(d.title)}</h2>
+    <div class="q">${esc(d.question)}</div>
+    <dl>${row('為何要你決定',d.why_user)}${row('目前卡住',d.blocked)}${row('正在燒錢',d.burning,'burn')}${row('沒回覆時的預設',d.default_action)}${row('預設生效',d.default_at)}${d.recommend||d.rationale?row('建議',[d.recommend?'選項 '+d.recommend:'',d.rationale].filter(Boolean).join(' — ')):''}${evidence(d)}</dl>
+    ${opts?`<div class="opts">${opts}</div>`:''}
+    ${open?`<textarea placeholder="${opts?'補充說明（選填）——或不選選項，直接寫你的決定':'你的決定'}" data-text></textarea>
+    <div class="actions"><button data-send>送出給 ${esc(d.curator)}</button><span class="meta">原文送出，存檔附時間</span></div>`:''}
+    ${answer}${sup}${note}
+  </div>`;
+}
+function render(){
+  if(DIRTY.size&&STATUS==='open')return;   // never wipe a half-typed answer on auto-refresh
+  const el=$('list');
+  if(!ITEMS.length){el.innerHTML=`<div class="empty">${STATUS==='open'?'目前沒有需要你決定的事 ✓':'沒有項目'}</div>`;return;}
+  el.innerHTML=ITEMS.map(card).join('');
+  el.querySelectorAll('.card').forEach(c=>{
+    const id=c.id;
+    c.querySelectorAll('input,textarea').forEach(i=>i.addEventListener('input',()=>DIRTY.add(id)));
+    const b=c.querySelector('[data-send]');if(!b)return;
+    b.addEventListener('click',async()=>{
+      const pick=c.querySelector('input[type=radio]:checked');const text=c.querySelector('[data-text]').value;
+      if(!pick&&!text.trim()){toast('請選一個選項或寫下你的決定',true);return;}
+      const what=(pick?'選項 '+pick.value:'')+(pick&&text.trim()?' + ':'')+(text.trim()?'文字回覆':'');
+      if(!confirm(`把「${what}」送給 ${ITEMS.find(x=>x.id===id).curator}？送出後無法修改。`))return;
+      b.disabled=true;
+      try{const r=await j(`/api/decision-items/${encodeURIComponent(id)}/answer`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({choice:pick?pick.value:null,text:text.trim()?text:null})});
+        toast(`已送出給 ${r.to}（訊息 ${r.message_id}）`);DIRTY.delete(id);await load();}
+      catch(e){toast(e.message,true);b.disabled=false;}
+    });
+  });
+  const h=decodeURIComponent(location.hash.slice(1));
+  if(h&&$(h)){$(h).classList.add('target');if(!render.scrolled){$(h).scrollIntoView();render.scrolled=true;}}
+}
+async function load(){
+  const d=await j(`/api/decision-items?status=${STATUS}`);
+  ITEMS=d.decisions;$('n-open').textContent=d.open+(d.urgent?` · 急 ${d.urgent}`:'');
+  document.title=`dispatch — 待你決定${d.open?` (${d.open})`:''}`;render();
+}
+$('filters').addEventListener('click',e=>{const p=e.target.closest('[data-s]');if(!p)return;
+  document.querySelectorAll('#filters .pill').forEach(x=>x.classList.toggle('on',x===p));STATUS=p.dataset.s;DIRTY.clear();load().catch(e=>toast(e.message,true));});
+window.addEventListener('hashchange',()=>{render.scrolled=false;if(STATUS!=='all'){const h=decodeURIComponent(location.hash.slice(1));if(h&&!ITEMS.some(x=>x.id===h)){document.querySelector('[data-s=all]').click();return;}}DIRTY.clear();render();});
+(async()=>{try{const w=await j('/api/whoami');$('me').textContent=w.handle;}catch(e){}
+  try{await load();const h=decodeURIComponent(location.hash.slice(1));if(h&&!ITEMS.some(x=>x.id===h))document.querySelector('[data-s=all]').click();}catch(e){if(e.message!=='401')toast(e.message,true);}
+  setInterval(()=>load().catch(()=>{}),30000);})();
+</script>
+</body>
+</html>

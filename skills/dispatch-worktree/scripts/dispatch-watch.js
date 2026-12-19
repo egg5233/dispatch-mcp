@@ -62,7 +62,9 @@ const REGISTRY_PATH =
   process.env.DISPATCH_REGISTRY || `${os.homedir()}/.dispatch/registry.json`;
 // runtime -> expected #{pane_current_command}. codex runs as a node process
 // (measured 2026-09-03 on %5: `node .../bin/codex --dangerously-bypass...`).
-const RUNTIME_CMD = { claude: "claude", codex: "node" };
+// gemini = Google's Antigravity CLI (`agy`), a native binary; its busy marker
+// is "esc to cancel" (dispatch-fleet passes it as DISPATCH_BUSY_MARKER).
+const RUNTIME_CMD = { claude: "claude", codex: "node", gemini: "agy" };
 const HUMAN_IDLE_MS = parseInt(process.env.DISPATCH_HUMAN_IDLE_MS || "8000", 10);
 // Composer placeholders that LOOK like residual text but are not. codex
 // renders a grey hint after its `\u203a` prompt; treat those as empty.
@@ -122,6 +124,14 @@ function resolveRuntime() {
 }
 const RUNTIME = resolveRuntime();
 const USE_GRACE = RUNTIME === "claude" && HOOK_GRACE_MS > 0;
+
+// codex treats fast typing as a paste, and an Enter that arrives too soon after it is NOT a submit: the line stays
+// in the composer. Measured on codex 0.177.3: a gap of 160 ms or less never submits, and 200 ms fails too when the
+// TUI stalls for a moment. So codex panes get a longer gap, and the watcher checks that its line has left the composer.
+const IS_CODEX = RUNTIME === "codex";
+const ENTER_DELAY_MS = parseInt(process.env.DISPATCH_ENTER_DELAY_MS || (IS_CODEX ? "1000" : "200"), 10);
+const SUBMIT_CHECK_MS = parseInt(process.env.DISPATCH_SUBMIT_CHECK_MS || "1500", 10);
+const SUBMIT_TRIES = 6;
 
 // Log `blocked:` (and post one `blocked` delivery record) at most once per
 // reason per BLOCK_LOG_MS, so a pane that sits in a blocked state for hours
@@ -190,6 +200,22 @@ function composerResidue(capture) {
     return rest;
   }
   return "";
+}
+
+// True only when the codex composer holds exactly OUR prompt (it may wrap over several lines) and nothing else, so a
+// repeated Enter can never submit something a human typed. Takes a plain capture.
+function ownPromptInComposer(capture) {
+  const lines = String(capture).split("\n");
+  let i = lines.length - 1;
+  while (i >= 0 && !/^\s*\u203a/.test(lines[i])) i--;
+  if (i < 0) return false;
+  let text = lines[i].replace(/^\s*\u203a/, "");
+  for (let j = i + 1; j < lines.length; j++) {
+    if (!lines[j].trim() || /^\s*\u2500/.test(lines[j])) break;
+    text += lines[j];
+  }
+  const squash = (x) => x.replace(/[\s\u00a0]+/g, "");
+  return squash(text) === squash(PROMPT);
 }
 
 function die(msg) {
@@ -328,6 +354,9 @@ function checkGuards(cb) {
             // that distinguishes a placeholder from half-typed input.
             execFile(TMUX_BIN, ["capture-pane", "-p", "-e", "-t", TMUX_TARGET], (e4, capE) => {
               if (e4) return cb(false, `capture-pane -e failed: ${e4.message}`);
+              if (IS_CODEX && ownPromptInComposer(cap)) {
+                return cb(false, "our own wake-up line is still unsent in the composer", true);
+              }
               const residue = composerResidue(String(capE));
               if (residue) {
                 return cb(false, `composer not empty: ${JSON.stringify(residue.slice(0, 40))}`);
@@ -355,13 +384,55 @@ function pokeTmux() {
       console.error("  Is tmux running? Is TMUX_TARGET correct? Is the pane still open?");
       return;
     }
-    setTimeout(() => {
+    if (IS_CODEX) submitting = true;      // no second poke while this one is under way
+    const pressEnter = () => setTimeout(() => {
       execFile(TMUX_BIN, ["send-keys", "-t", TMUX_TARGET, "Enter"], (e2) => {
         if (e2) console.error(`[${ts()}] tmux send-keys (Enter) failed: ${e2.message}`);
-        else { console.log(`[${ts()}] fired "${PROMPT}" → ${TMUX_TARGET}  (${label})`); postWake("keystroke", label); pendingIds = []; }
+        else {
+          console.log(`[${ts()}] fired "${PROMPT}" → ${TMUX_TARGET}  (${label})`); postWake("keystroke", label); pendingIds = [];
+          if (IS_CODEX) verifySubmitted(1);
+        }
+        if (e2) submitting = false;
       });
-    }, 200);
+    }, ENTER_DELAY_MS);
+    if (IS_CODEX) whenLineShown(pressEnter); else pressEnter();
   });
+}
+
+// codex only: start the gap once the typed line is on screen. While the TUI is stalled the composer still looks empty,
+// and the text and the Enter would reach it together. Gives up waiting after SHOWN_MAX_MS and goes on.
+const SHOWN_MAX_MS = 20000;
+function whenLineShown(next, waited = 0) {
+  execFile(TMUX_BIN, ["capture-pane", "-p", "-t", TMUX_TARGET], (e, cap) => {
+    if ((!e && ownPromptInComposer(cap)) || waited >= SHOWN_MAX_MS) return next();
+    setTimeout(() => whenLineShown(next, waited + 250), 250);
+  });
+}
+
+// codex only: look at the composer after the Enter; while it still holds exactly our line, press Enter again.
+let submitting = false;
+function verifySubmitted(attempt) {
+  submitting = true;
+  setTimeout(() => {
+    execFile(TMUX_BIN, ["display", "-p", "-t", TMUX_TARGET, "#{pane_dead} #{pane_current_command}"], (e0, st) => {
+      if (e0 || String(st).trim() !== `0 ${EXPECT_CMD}`) { submitting = false; return logBlocked("submit check: agent not running"); }
+      execFile(TMUX_BIN, ["capture-pane", "-p", "-t", TMUX_TARGET], (e1, cap) => {
+        if (e1) { submitting = false; return logBlocked(`submit check: capture-pane failed: ${e1.message}`); }
+        if (!ownPromptInComposer(cap)) {
+          submitting = false;
+          console.log(`[${ts()}] submitted → ${TMUX_TARGET} (checked after Enter ${attempt})`);
+          return;
+        }
+        if (attempt >= SUBMIT_TRIES) {
+          submitting = false;
+          wakePending = true;   // the guard recognises our line on a later tick and tries again
+          return logBlocked(`wake-up line NOT submitted after ${attempt} x Enter`);
+        }
+        console.log(`[${ts()}] line still in the composer after Enter ${attempt}, pressing Enter again`);
+        execFile(TMUX_BIN, ["send-keys", "-t", TMUX_TARGET, "Enter"], () => verifySubmitted(attempt + 1));
+      });
+    });
+  }, SUBMIT_CHECK_MS);
 }
 
 // Ask the server whether anything at medium+ is still unread for this
@@ -376,7 +447,7 @@ function stillUnread(cb) {
       headers: { Authorization: `Bearer ${TOKEN}` }, timeout: 3000 }, (res) => {
       let body = "";
       res.on("data", (c) => (body += c));
-      res.on("end", () => { try { cb((JSON.parse(body).count || 0) > 0); } catch { cb(true); } });
+      res.on("end", () => { try { cb((JSON.parse(body).count || 0) > 0, res.statusCode === 200); } catch { cb(true); } });
     });
     req.on("error", () => cb(true));
     req.on("timeout", () => { req.destroy(); cb(true); });
@@ -397,7 +468,22 @@ function presenceBusy(cb) {
       headers: { Authorization: `Bearer ${TOKEN}` }, timeout: 3000 }, (res) => {
       let body = "";
       res.on("data", (c) => (body += c));
-      res.on("end", () => { try { const p = JSON.parse(body); cb(p.fresh && p.state === "busy", p); } catch { cb(false); } });
+      res.on("end", () => {
+        try {
+          const p = JSON.parse(body);
+          // A "busy" older than PRESENCE_TRUST_S is not trusted on its own: the
+          // screen guards below still catch a real long turn ("esc to interrupt"
+          // shows for the whole turn), but a presence that never left busy (no
+          // Stop hook reached the server) must not hold every wake for the
+          // server's 6 h freshness window. One seat, 2026-12-18: 3 h stall.
+          const busy = p.fresh && p.state === "busy";
+          if (busy && p.age_s != null && p.age_s > PRESENCE_TRUST_S) {
+            logBlocked(`presence busy for ${p.age_s}s (> ${PRESENCE_TRUST_S}s) — not trusted alone, checking the screen`);
+            return cb(false, p);
+          }
+          cb(busy, p);
+        } catch { cb(false); }
+      });
     });
     req.on("error", () => cb(false));
     req.on("timeout", () => { req.destroy(); cb(false); });
@@ -405,9 +491,11 @@ function presenceBusy(cb) {
   } catch { cb(false); }
 }
 
+const PRESENCE_TRUST_S = parseInt(process.env.DISPATCH_PRESENCE_TRUST_S || "900", 10);
+
 let graceChecking = false;
 function maybeWake() {
-  if (!wakePending) return;
+  if (!wakePending || submitting) return;
   if (Date.now() - lastFiredAt < MIN_INTERVAL) return;
   if (USE_GRACE) {
     const waited = Date.now() - pendingSince;
@@ -437,8 +525,15 @@ function fireIfIdle(waitedMs) {
 }
 
 function fireIfIdleScreen(waitedMs) {
-  checkGuards((ok, reason) => {
-    if (!wakePending) return;      // drained while checking
+  checkGuards((ok, reason, ownLine) => {
+    if (!wakePending || submitting) return;      // drained while checking
+    if (ownLine) {                 // left over from an Enter that codex swallowed: finish it, do not type it twice
+      logBlocked(reason);
+      wakePending = false;
+      lastFiredAt = Date.now();
+      execFile(TMUX_BIN, ["send-keys", "-t", TMUX_TARGET, "Enter"], () => verifySubmitted(1));
+      return;
+    }
     if (!ok) { logBlocked(reason); return; }  // retry next tick; payload safe on server
     clearBlocked();
     wakePending = false;
@@ -504,6 +599,13 @@ function connect() {
         return;
       }
       console.log(`[${ts()}] connected to ${URL_STR}`);
+      if (IS_CODEX) {   // codex has no hooks: a message that arrived while this watcher was down would wake nobody
+        stillUnread((unread, known) => {
+          if (!unread || !known || wakePending) return;
+          lastLabel = "unread message(s) found on connect"; pendingSince = Date.now(); wakePending = true;
+          console.log(`[${ts()}] wake pending (idle-gated): ${lastLabel}`);
+        });
+      }
 
       let buffer = "";
       res.on("data", (chunk) => {
@@ -596,6 +698,7 @@ console.log(`  idle gate:    poll ${IDLE_POLL_MS}ms, busy marker "${BUSY_MARKER}
 console.log(`  min wake:     priority ${MIN_WAKE_PRIORITY}+ (lower waits for the agent's next turn)`);
 console.log(`  hook grace:   ${USE_GRACE ? `${HOOK_GRACE_MS}ms for runtime=${RUNTIME} (keystroke is last resort)` : `off (runtime=${RUNTIME || "?"})`}`);
 console.log(`  guards:       ${GUARDS_OFF ? "DISABLED (DISPATCH_GUARDS_OFF=1)" : `expect cmd "${EXPECT_CMD || "<unknown — will fail closed>"}", human-idle ${HUMAN_IDLE_MS}ms`}`);
+console.log(`  enter:        ${ENTER_DELAY_MS}ms after the text${IS_CODEX ? `, submit checked (up to ${SUBMIT_TRIES} x Enter)` : ""}`);
 console.log(`  reconnect:    ${RECONNECT_MS}ms`);
 console.log(`  dry run:      ${DRY_RUN}`);
 console.log();

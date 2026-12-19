@@ -10,7 +10,12 @@ Behaviour per event (spec: DISPATCH-V2-SPEC.md §P1.4):
   PostToolUse       immediate unread → additionalContext (full text first time,
                     one-line reminder afterwards)
   Stop              presence=turn_end; unread medium+ → block with summary;
-                    open task and no report this turn → block ("report first");
+                    open task whose state CHANGED since the seat's last report
+                    (a task added, closed, re-statused or acked) and no report
+                    this turn → block ("report first"); an unchanged open task
+                    no longer forces a [STATE] report every turn (T-20261219-09;
+                    a silent idle stall is caught by dispatch-idle-watchdog).
+                    DISPATCH_STOP_REPORT=every restores the old every-turn rule.
                     stop_hook_active=true → always allow
   Notification      idle_prompt → presence=idle
   SessionEnd        presence=offline
@@ -24,6 +29,7 @@ Every server call has a ≤2s timeout; if the server is down we exit 0 silently.
 """
 import json
 import os
+import signal
 import sys
 import time
 
@@ -146,6 +152,66 @@ def immediate_text(d, full_ids):
     return "\n".join(lines)
 
 
+# ── Stop: report only on a change (T-20261219-09) ──────────────────────
+# Per HANDLE (not per session: a /clear or a fresh session must not re-demand
+# a report): the open-task signature as of the seat's last report.
+
+def _report_path(handle):
+    return os.path.join(STATE_DIR, "%s.report-sig.json" % handle)
+
+
+def task_sig(d):
+    return sorted("%s:%s:%s" % (t["id"], t.get("status"), "acked" if t.get("acked_at") else "-")
+                  for t in d.get("open_tasks") or [])
+
+
+def _load_report(handle):
+    try:
+        with open(_report_path(handle), encoding="utf-8") as f:
+            r = json.load(f)
+        return r if isinstance(r, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def note_report(handle, d, force=False):
+    """Record the current task signature when the seat reported since we last looked (or on first sight)."""
+    rec = _load_report(handle)
+    if not force and rec is not None and rec.get("last_report_at") == d.get("last_report_at") and not d.get("reported_since"):
+        return rec
+    rec = {"last_report_at": d.get("last_report_at"), "sig": task_sig(d), "at": time.time()}
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = _report_path(handle) + ".tmp%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        os.replace(tmp, _report_path(handle))
+    except OSError:
+        pass
+    return rec
+
+
+def task_state_changed(handle, d):
+    if os.environ.get("DISPATCH_STOP_REPORT") == "every":
+        return True
+    rec = _load_report(handle)
+    if rec is None or rec.get("last_report_at") != d.get("last_report_at"):
+        note_report(handle, d, force=True)   # first sight, or a report we have not seen yet: that is the baseline
+        return False
+    return task_sig(d) != rec.get("sig")
+
+
+def task_change_text(handle, d):
+    if os.environ.get("DISPATCH_STOP_REPORT") == "every":
+        return "every-turn rule"
+    old = set((_load_report(handle) or {}).get("sig") or [])
+    new = set(task_sig(d))
+    parts = ["new/changed: " + ", ".join(sorted(new - old))] if new - old else []
+    if old - new:
+        parts.append("gone/was: " + ", ".join(sorted(old - new)))
+    return "; ".join(parts) or "changed"
+
+
 def main():
     event = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
@@ -238,10 +304,13 @@ def main():
         if n_med_plus:
             reason = ("%d unread dispatch message(s) at medium+ priority. Run `%s --priority medium+` first, act on them, "
                       "and report to coord with dispatch-send before stopping.\n%s" % (n_med_plus, RECV_HINT, digest_text(d, handle)))
-        elif d.get("open_tasks") and turn_start and d.get("reported_since") is False:
-            reason = ("You hold %d open dispatch task(s) and have not sent a report this turn. Before stopping, run "
+        elif d.get("open_tasks") and turn_start and d.get("reported_since") is False and task_state_changed(handle, d):
+            reason = ("You hold %d open dispatch task(s), their state changed since your last report (%s), and you have "
+                      "not sent a report this turn. Before stopping, run "
                       "`~/.dispatch/dispatch-send coord --type report --state <done|continuing|waiting|blocked> --re <task id> \"[STATE] what you did + current state\"`.\n%s"
-                      % (len(d["open_tasks"]), digest_text(d, handle)))
+                      % (len(d["open_tasks"]), task_change_text(handle, d), digest_text(d, handle)))
+        else:
+            note_report(handle, d)
         if reason:
             st["blocked_turn"] = turn_start
             save_state(handle, session_id, st)
@@ -280,14 +349,29 @@ def _waiter_pid_path(handle, session_id):
     return os.path.join(STATE_DIR, "%s-%s.wait.pid" % (handle, (session_id or "nosession")[:36]))
 
 
-def _kill_waiter(handle, session_id):
+def _read_waiter_pid(handle, session_id):
     try:
         with open(_waiter_pid_path(handle, session_id)) as f:
-            pid = int(f.read().strip() or 0)
-        if pid and pid != os.getpid():
-            os.kill(pid, 15)
+            return int(f.read().strip() or 0)
     except (OSError, ValueError):
-        pass
+        return 0
+
+
+def _kill_waiter(handle, session_id, retire=True):
+    """SIGTERM the session's waiter. With retire=True the pid file is removed
+    FIRST, so the waiter's SIGTERM handler sees it was retired on purpose and
+    exits 0 (no "Stop hook failed" line in the pane)."""
+    pid = _read_waiter_pid(handle, session_id)
+    if retire:
+        try:
+            os.remove(_waiter_pid_path(handle, session_id))
+        except OSError:
+            pass
+    if pid and pid != os.getpid():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
 
 
 def wait_loop(tok, handle, session_id):
@@ -295,18 +379,42 @@ def wait_loop(tok, handle, session_id):
     total = float(os.environ.get("DISPATCH_WAIT_TOTAL_S", "600"))
     min_pri = os.environ.get("DISPATCH_WAIT_PRIORITY", "medium")
     log = os.path.join(STATE_DIR, "wait.log")
-    _kill_waiter(handle, session_id)
-    try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        with open(_waiter_pid_path(handle, session_id), "w") as f:
-            f.write(str(os.getpid()))
-    except OSError:
-        pass
 
     def logln(msg):
         try:
             with open(log, "a") as f:
                 f.write("%s %s %s pid=%d %s\n" % (time.strftime("%H:%M:%S"), handle, (session_id or "-")[:8], os.getpid(), msg))
+        except OSError:
+            pass
+
+    me = os.getpid()
+
+    def on_term(signum, frame):
+        # Retired on purpose (a newer waiter took the pid file, or SessionEnd
+        # removed it): a normal end, exit 0 so Claude Code does not print
+        # "Stop hook failed / Terminated". Any other SIGTERM is unexpected and
+        # keeps the default 128+15, so a real kill still shows in the pane.
+        if _read_waiter_pid(handle, session_id) != me:
+            logln("replaced -> exit 0")
+            os._exit(0)
+        logln("SIGTERM while still the current waiter -> exit 143")
+        os._exit(128 + signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, on_term)
+    # Take the pid file BEFORE signalling the old waiter, so when its handler
+    # runs it already sees a different pid there.
+    old = _read_waiter_pid(handle, session_id)
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = _waiter_pid_path(handle, session_id) + ".tmp%d" % me
+        with open(tmp, "w") as f:
+            f.write(str(me))
+        os.replace(tmp, _waiter_pid_path(handle, session_id))
+    except OSError:
+        pass
+    if old and old != me:
+        try:
+            os.kill(old, signal.SIGTERM)
         except OSError:
             pass
     logln("wait start total=%ss min=%s" % (total, min_pri))

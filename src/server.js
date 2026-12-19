@@ -68,6 +68,7 @@ import {
   projectSummary,
 } from "./store.js";
 import { writeTaskMirror, TASKS_DIR, tasksDirForProject } from "./mirror.js";
+import { mountDecisions } from "./decisions.js";
 import { execFile } from "child_process";
 import { readFileSync as readFileSyncFs } from "fs";
 import { homedir } from "os";
@@ -577,9 +578,10 @@ function createMcpServer(identity) {
     "Cancel a task that is no longer needed. Response includes worktree cleanup commands if you had one set up.",
     {
       id: z.string().describe("Task ID"),
+      reason: z.string().optional().describe("Why it was cancelled (recorded on the task and in its mirror)"),
     },
-    async ({ id }) => {
-      const task = cancelTask(id);
+    async ({ id, reason }) => {
+      const task = cancelTask(id, reason || "");
       emitTaskEvent("task_cancelled", task, identity);
       mirrorTask(id);
       return {
@@ -1035,7 +1037,15 @@ function handleSend(identity, payload) {
   // type=task → a task row, linked both ways.
   if (type === "task") {
     const taskProject = explicitProject || projectOf(identity) || (to ? projectOf(to) : null) || null;
-    const task = createTaskFromMessage(message, title, taskProject);
+    // The message is already stored and will be delivered. A failed task row must
+    // not turn into a bare 500: the sender would resend and duplicate the message.
+    let task = null;
+    try {
+      task = createTaskFromMessage(message, title, taskProject);
+    } catch (e) {
+      console.error(`[send] message ${message.id} delivered but createTask failed: ${e.message}`);
+      effects.task_error = String(e.message || e);
+    }
     if (task) {
       db.prepare(`UPDATE messages SET task_id = ? WHERE id = ?`).run(task.id, message.id);
       message.task_id = task.id;
@@ -1709,6 +1719,9 @@ import { fileURLToPath } from "url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const dashboardHtml = readFileSync(join(__dirname, "dashboard.html"), "utf-8");
 const loginHtml = readFileSync(join(__dirname, "login.html"), "utf-8");
+
+// "Decisions needed" page + curator CLI API + Telegram notice (src/decisions.js)
+mountDecisions(app, { db, requireJwt, httpIdentity, handleSend, listProjects, getSetting, projectOf, srcDir: __dirname });
 
 app.get("/login", (req, res) => {
   res.type("html").send(loginHtml);

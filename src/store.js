@@ -114,6 +114,7 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_deliveries_msg ON deliveries (message_id);
+  CREATE INDEX IF NOT EXISTS idx_deliveries_msg_handle ON deliveries (message_id, handle);
 
   CREATE TABLE IF NOT EXISTS message_reads (
     handle TEXT NOT NULL,
@@ -182,6 +183,13 @@ migrateColumn("messages", "force", "force INTEGER NOT NULL DEFAULT 0");
 // agent (Stop block / immediate injection). While it is in the future the
 // watcher must not type and the Wait waiter must not rewake for it.
 migrateColumn("messages", "handling_until", "handling_until TEXT");
+// threadFor walks re / task_id; without these each step scanned the whole table (2026-11-02).
+// Created here, AFTER the migrations above add re / task_id: in the CREATE block a fresh DB
+// has neither column yet and startup failed with "no such column: re" (T-20261214-16).
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_messages_re ON messages (re);
+  CREATE INDEX IF NOT EXISTS idx_messages_task ON messages (task_id);
+`);
 // tasks: ack tracking + documents + the message thread that spawned it
 migrateColumn("tasks", "ack_required", "ack_required INTEGER NOT NULL DEFAULT 0");
 migrateColumn("tasks", "acked_at", "acked_at TEXT");
@@ -313,8 +321,10 @@ const stmts = {
       ack_required, documents, thread_id, project
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `),
+  // length first: ids are text, so plain id DESC sorts T-…-99 above T-…-100 and the
+  // day's sequence would re-issue -100 forever (UNIQUE tasks.id, 2026-10-26)
   lastTaskIdForDay: db.prepare(`
-    SELECT id FROM tasks WHERE id LIKE ? ORDER BY id DESC LIMIT 1
+    SELECT id FROM tasks WHERE id LIKE ? ORDER BY length(id) DESC, id DESC LIMIT 1
   `),
   ackTask: db.prepare(`
     UPDATE tasks
@@ -371,7 +381,7 @@ const stmts = {
     WHERE id = ? AND kind = 'review'
   `),
   cancelTask: db.prepare(`
-    UPDATE tasks SET status = 'cancelled', updated_at = datetime('now')
+    UPDATE tasks SET status = 'cancelled', result = ?, updated_at = datetime('now')
     WHERE id = ?
   `),
   addComment: db.prepare(`
@@ -560,14 +570,23 @@ const stmts = {
   insertDelivery: db.prepare(`
     INSERT INTO deliveries (message_id, handle, method, detail) VALUES (?, ?, ?, ?)
   `),
+  // Latest row per (method, detail) for one message: the dashboard only shows which paths
+  // reached it, and one message had collected 60k identical 'blocked' rows (2026-11-02).
   deliveriesFor: db.prepare(`
     SELECT message_id, handle, method, detail, created_at FROM deliveries
-     WHERE message_id = ? ORDER BY created_at ASC, id ASC
+     WHERE id IN (SELECT MAX(id) FROM deliveries WHERE message_id = ? GROUP BY handle, method, detail)
+     ORDER BY created_at ASC, id ASC LIMIT 200
   `),
+  // The newest 5000 since a time, oldest first.
   recentDeliveries: db.prepare(`
-    SELECT message_id, handle, method, detail, created_at FROM deliveries
-     WHERE created_at >= ? ORDER BY created_at ASC, id ASC
+    SELECT * FROM (SELECT message_id, handle, method, detail, created_at, id FROM deliveries
+                    WHERE created_at >= ? ORDER BY id DESC LIMIT 5000)
+     ORDER BY created_at ASC, id ASC
   `),
+  lastDeliveryFor: db.prepare(`
+    SELECT id, method, detail FROM deliveries WHERE message_id IS ? AND handle = ? ORDER BY id DESC LIMIT 1
+  `),
+  touchDelivery: db.prepare(`UPDATE deliveries SET created_at = datetime('now') WHERE id = ?`),
   childrenOf: db.prepare(`SELECT * FROM messages WHERE re = ? ORDER BY created_at ASC, rowid ASC`),
   byTask: db.prepare(`SELECT * FROM messages WHERE task_id = ? ORDER BY created_at ASC, rowid ASC`),
   reportsForTask: db.prepare(`
@@ -774,8 +793,8 @@ export function completeTask(id, result = "") {
   return getTask(id);
 }
 
-export function cancelTask(id) {
-  stmts.cancelTask.run(id);
+export function cancelTask(id, result = "") {
+  stmts.cancelTask.run(result, id);
   return getTask(id);
 }
 
@@ -1008,7 +1027,15 @@ export function pruneMessages(cutoff) {
 export function recordDelivery(handle, method, messageIds = [], detail = null) {
   const ids = Array.isArray(messageIds) && messageIds.length ? messageIds : [null];
   const tx = db.transaction(() => {
-    for (const id of ids) stmts.insertDelivery.run(id, handle, method, detail);
+    for (const id of ids) {
+      // A watcher re-posts the same 'blocked' reason every 30 s for every message it still
+      // holds; refresh the identical last row instead of adding one (~42k rows/day, 2026-11-02).
+      if (method === "blocked") {
+        const last = stmts.lastDeliveryFor.get(id, handle);
+        if (last && last.method === "blocked" && last.detail === detail) { stmts.touchDelivery.run(last.id); continue; }
+      }
+      stmts.insertDelivery.run(id, handle, method, detail);
+    }
   });
   tx();
   return ids.length;
@@ -1064,14 +1091,20 @@ export function threadFor(messageId) {
     if (!parent) break;
     root = parent;
   }
+  // Each task is expanded once and the queue is walked by index, not shift(): the old loop
+  // re-queued the whole task for every member (N² rows, 4–30 s and ~1 GB on an 800-message
+  // task, blocking the event loop; 2026-11-02). Same visit order, same result.
   const queue = [root];
-  while (queue.length) {
-    const m = queue.shift();
+  const expanded = new Set();
+  for (let i = 0; i < queue.length && seen.size <= 500; i++) {
+    const m = queue[i];
     if (seen.has(m.id)) continue;
     seen.set(m.id, m);
-    for (const c of stmts.childrenOf.all(m.id)) queue.push(c);
-    if (m.task_id) for (const t of stmts.byTask.all(m.task_id)) queue.push(t);
-    if (seen.size > 500) break;
+    for (const c of stmts.childrenOf.all(m.id)) if (!seen.has(c.id)) queue.push(c);
+    if (m.task_id && !expanded.has(m.task_id)) {
+      expanded.add(m.task_id);
+      for (const t of stmts.byTask.all(m.task_id)) if (!seen.has(t.id)) queue.push(t);
+    }
   }
   const rows = [...seen.values()].sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
   return { root_id: root.id, task_id: root.task_id || rows.find((r) => r.task_id)?.task_id || null, messages: parseAttachments(rows) };

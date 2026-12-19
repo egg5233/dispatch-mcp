@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Curate the "decisions needed" page (coordinator only).
+
+Agents never put questions on the page themselves: they take a reversible default, keep
+working, and raise the question to coord. Coord files it here; the human answers on the
+dashboard page /decisions; the answer comes back to coord as a dispatch message.
+
+usage:
+  dispatch-decision create --title T --question Q [item flags] [--no-notify]
+  dispatch-decision update <id> [item flags]          (--option replaces ALL options)
+  dispatch-decision supersede <id> --by <other id> [--note N]
+  dispatch-decision supersede <id> [item flags] [--note N] [--no-notify]
+                                                       (new item = copy of <id> + the flags)
+  dispatch-decision close <id> [--expired] [--note N]  (--expired = unanswered, default applied)
+  dispatch-decision list [--status open|answered|superseded|expired|closed|all] [--json]
+  dispatch-decision show <id> [--json]
+  dispatch-decision notify-test                        (send a Telegram test message)
+
+item flags:
+  --title T              one line; the ONLY text that goes to Telegram
+  --question Q           the question, in full
+  --why W                why it is the user's to decide (money, a rule the user set, publishing…)
+  --option "label|consequence"      repeat; keys A, B, C… in order
+  --option "K=label|consequence"    or give the key yourself
+  --recommend K          the recommended option key
+  --rationale R          why that recommendation
+  --default D            what happens if the user does not answer: begins with an option key
+  --default-free         --default is NOT one of the options (skips that check)
+  --default-at WHEN      when that default applies (free text, e.g. "2026-12-05 09:00 UTC+8")
+  --blocked B            what is blocked right now
+  --burning B            what is burning money now (e.g. "rented GPU idle, $0.40/h")
+  --urgent | --not-urgent    default: urgent when --burning or --blocked is given
+  --raised-by H          the agent that raised the question
+  --evidence PATH|URL    repeat; a file on this host (readable from the page) or a link
+  --project P            default: the curator's project
+
+Text flags accept @file to read the value from a file (e.g. --question @/path/q.md).
+
+Lint (create / update / supersede refuse the item, exit 2, and say why; T-20261219-09):
+  * an option label may not begin with an option key, its own or another's ("B", "A.", "(C)",
+    "Option B", "選項 B", ...): on D-20261219-01 option A was labelled "B" and B "A", and the
+    user's answer could not be read;
+  * --recommend must be an existing option key;
+  * --default must begin with an existing option key ("B", "B: keep watching", "B：…");
+    --default-free accepts a default that is not one of the options (e.g. "nothing is rented").
+After a successful create / update / supersede the item is printed as the page shows it.
+"""
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import dispatchlib as D  # noqa: E402
+
+USAGE = __doc__.strip()
+TEXT = {"--title": "title", "--question": "question", "--why": "why_user", "--recommend": "recommend",
+        "--rationale": "rationale", "--default": "default_action", "--default-at": "default_at",
+        "--blocked": "blocked", "--burning": "burning", "--raised-by": "raised_by", "--project": "project"}
+
+
+def val(s):
+    if s.startswith("@") and os.path.isfile(s[1:]):
+        return open(s[1:], encoding="utf-8").read()
+    return s
+
+
+def parse_item(args):
+    body, rest, opts, ev = {}, {}, [], []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else None
+        if a in TEXT or a in ("--option", "--evidence", "--by", "--note", "--status"):
+            if nxt is None:
+                D.die("%s needs a value" % a, 2)
+            i += 2
+            if a in TEXT:
+                body[TEXT[a]] = val(nxt)
+            elif a == "--option":
+                key = None
+                text = val(nxt)
+                head = text.split("|", 1)[0]
+                if "=" in head and len(head.split("=", 1)[0].strip()) <= 3:
+                    key, text = text.split("=", 1)
+                label, _, cons = text.partition("|")
+                o = {"label": label.strip(), "consequence": cons.strip()}
+                if key:
+                    o["key"] = key.strip()
+                opts.append(o)
+            elif a == "--evidence":
+                e = nxt if nxt.startswith(("http://", "https://")) else os.path.abspath(os.path.expanduser(nxt))
+                if not e.startswith("http") and not os.path.isfile(e):
+                    print("warning: evidence %s is not a file on this host" % e, file=sys.stderr)
+                ev.append(e)
+            else:
+                rest[a[2:]] = val(nxt)
+            continue
+        if a == "--urgent":
+            body["urgent"] = True
+        elif a == "--not-urgent":
+            body["urgent"] = False
+        elif a == "--no-notify":
+            body["notify"] = False
+        elif a == "--default-free":
+            rest["default-free"] = True
+        elif a in ("--json", "--expired", "--all"):
+            rest[a[2:]] = True
+        else:
+            D.die("unknown argument %r (see dispatch-decision --help)" % a, 2)
+        i += 1
+    if opts:
+        body["options"] = opts
+    if ev:
+        body["evidence"] = ev
+    return body, rest
+
+
+KEY_TOKEN = re.compile(r"^\s*(?:option|opt\.?|choice|選項|方案|選)?\s*[(\[（【]?\s*([A-Za-z])\s*[)\]）】]?\s*(?=$|[.):：、,，;；]|\s+[-–—:：])",
+                       re.IGNORECASE)
+DEFAULT_KEY = re.compile(r"^\s*(?:option|選項|方案)?\s*[(\[（【]?\s*([A-Za-z])\s*[)\]）】]?\s*(?=$|[^A-Za-z0-9])", re.IGNORECASE)
+
+
+def effective_options(opts):
+    """Option keys as the server assigns them: the given key, else A, B, C... by position."""
+    return [dict(o, key=str(o.get("key") or chr(65 + i)).strip().upper()) for i, o in enumerate(opts)]
+
+
+def lint(body, rest, existing=None):
+    """Problems that make a decision item ambiguous on the page; [] = fine."""
+    opts = effective_options(body["options"]) if "options" in body else (existing or {}).get("options") or []
+    keys = [o["key"] for o in opts]
+    errs = []
+    if "options" in body:
+        for o in opts:
+            m = KEY_TOKEN.match(o["label"])
+            if not o["label"]:
+                errs.append("option %s has an empty label" % o["key"])
+            elif m and m.group(1).upper() in keys:
+                k = m.group(1).upper()
+                errs.append("option %s's label %r begins with %s key %s: the page shows it as \"%s. %s\". "
+                            "Write the label without a key." % (o["key"], o["label"], "its own" if k == o["key"] else "option",
+                                                                k, o["key"], o["label"]))
+    rec = body.get("recommend")
+    if rec is not None and keys and str(rec).strip().upper() not in keys:
+        errs.append("--recommend %r is not an option key (%s)" % (rec, ", ".join(keys)))
+    dft = body.get("default_action")
+    if dft is not None and keys and not rest.get("default-free"):
+        m = DEFAULT_KEY.match(dft)
+        if not m or m.group(1).upper() not in keys:
+            errs.append("--default %r does not begin with an option key (%s). Start it with the key (\"B\" or "
+                        "\"B: what happens\"), or pass --default-free if the default is not one of the options."
+                        % (dft[:60], ", ".join(keys)))
+    elif dft is not None and not keys and not rest.get("default-free") and "options" in body:
+        errs.append("--default given but there are no options")
+    return errs
+
+
+def check_or_die(body, rest, existing=None):
+    errs = lint(body, rest, existing)
+    if errs:
+        for e in errs:
+            print("dispatch-decision: " + e, file=sys.stderr)
+        D.die("item refused (%d problem%s); nothing was sent" % (len(errs), "" if len(errs) == 1 else "s"), 2)
+
+
+def call(method, path, body=None):
+    _, tok = D.identity()
+    if not tok:
+        D.die("no dispatch identity (run inside your agent's tmux pane, or set DISPATCH_TOKEN)", 2)
+    try:
+        st, r = D.http(method, path, body, token=tok, timeout=30)
+    except D.DispatchError as e:
+        D.die(str(e))
+    if st != 200:
+        D.die("HTTP %s: %s" % (st, (r or {}).get("error", r)))
+    return r
+
+
+def line(d):
+    flag = "URGENT " if d.get("urgent") and d["status"] == "open" else ""
+    return "%-14s %-10s %s%s  [%s, %s]" % (d["id"], d["status"], flag, d["title"],
+                                         d.get("raised_by") or d["curator"], d["created_at_display"][5:16])
+
+
+def show(d):
+    out = [line(d), "", d["question"].rstrip(), ""]
+    for k, lbl in (("why_user", "why yours"), ("blocked", "blocked"), ("burning", "burning"),
+                   ("default_action", "default"), ("default_at", "default at"), ("recommend", "recommend"),
+                   ("rationale", "rationale")):
+        if d.get(k):
+            out.append("%-11s %s" % (lbl + ":", d[k]))
+    for o in d["options"]:
+        out.append("  %s. %s%s" % (o["key"], o["label"], ("  → " + o["consequence"]) if o["consequence"] else ""))
+    for e in d["evidence"]:
+        out.append("evidence:   %s" % e)
+    if d.get("supersedes"):
+        out.append("supersedes: %s" % d["supersedes"])
+    if d.get("superseded_by"):
+        out.append("superseded by: %s" % d["superseded_by"])
+    if d["status"] == "answered":
+        out += ["", "ANSWER by %s at %s (message %s):" % (d["answered_by"], d["answered_at_display"], d["answer_msg_id"]),
+                "  choice: %s" % (d["answer_choice"] or "(none)")]
+        if d.get("answer_text"):
+            out += ["  text (verbatim):", d["answer_text"]]
+    if d.get("status_note"):
+        out.append("note: %s" % d["status_note"])
+    out.append("telegram: %s" % (("sent " + d["notified_at_display"]) if d.get("notified_at")
+                                 else ("FAILED: " + d["notify_error"]) if d.get("notify_error") else "not sent"))
+    for e in d.get("events", []):
+        out.append("  · %s %-8s %s" % (e["at_display"][5:19], e["actor"] or "", e["action"]))
+    return "\n".join(out)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(USAGE)
+        return 0 if argv else 2
+    cmd, args = argv[0], argv[1:]
+    if cmd in ("update", "supersede", "close", "show"):
+        if not args or args[0].startswith("--"):
+            D.die("%s needs a decision id" % cmd, 2)
+        did, args = args[0], args[1:]
+    body, rest = parse_item(args)
+    js = rest.pop("json", False)
+
+    rest_lint = dict(rest)
+    rest.pop("default-free", None)
+    if cmd == "create":
+        check_or_die(body, rest_lint)
+        r = call("POST", "/decision/create", body)
+    elif cmd == "update":
+        body.pop("notify", None)
+        if any(k in body for k in ("options", "recommend", "default_action")):
+            check_or_die(body, rest_lint, call("GET", "/decision/%s" % did))
+        r = call("POST", "/decision/%s/update" % did, body)
+    elif cmd == "supersede":
+        if "by" not in rest and any(k in body for k in ("options", "recommend", "default_action")):
+            check_or_die(body, rest_lint, call("GET", "/decision/%s" % did))
+        if "by" in rest:
+            body["by"] = rest["by"]
+        if "note" in rest:
+            body["note"] = rest["note"]
+        r = call("POST", "/decision/%s/supersede" % did, body)
+    elif cmd == "close":
+        r = call("POST", "/decision/%s/close" % did,
+                 {"status": "expired" if rest.get("expired") else "closed", "note": rest.get("note")})
+    elif cmd == "list":
+        status = "all" if rest.get("all") else rest.get("status", "open")
+        r = call("GET", "/decision/list?status=%s" % status)
+        if js:
+            print(json.dumps(r, ensure_ascii=False, indent=1))
+        else:
+            for d in r["decisions"]:
+                print(line(d))
+            if not r["decisions"]:
+                print("(no %s decisions)" % status)
+        return 0
+    elif cmd == "show":
+        r = call("GET", "/decision/%s" % did)
+        print(json.dumps(r, ensure_ascii=False, indent=1) if js else show(r))
+        return 0
+    elif cmd == "notify-test":
+        r = call("POST", "/decision/notify-test", {})
+        print("telegram test sent (message_id %s)" % r.get("message_id"))
+        return 0
+    else:
+        D.die("unknown command %r (see dispatch-decision --help)" % cmd, 2)
+
+    if js:
+        print(json.dumps(r, ensure_ascii=False, indent=1))
+        return 0
+    if r.get("superseded"):
+        print("superseded: " + line(r["superseded"]))
+    if cmd in ("create", "update", "supersede") and r.get("decision", {}).get("id") and "by" not in body:
+        # as the page shows it: the full item (options as "KEY. label"), read back from the server
+        try:
+            print(show(call("GET", "/decision/%s" % r["decision"]["id"])))
+        except SystemExit:
+            print(line(r["decision"]))
+    else:
+        print(line(r["decision"]))
+    if cmd in ("create", "supersede") and "by" not in body:
+        print("telegram: %s" % ("queued" if body.get("notify", True) else "skipped (--no-notify)"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

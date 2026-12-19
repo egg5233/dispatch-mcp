@@ -11,7 +11,7 @@ usage: dispatch-fleet check [--json]        audit every handle (tmux pane, watch
                                        coordinators). add/remove/assign write fleet.json AND the server
                                        (node src/admin.js). Defaults: --session <name>, --coordinator
                                        coord-<name>. remove refuses while handles are still assigned.
-       dispatch-fleet add <handle> --project <p> --cwd <dir> [--runtime claude|codex] [--session <tmux>]
+       dispatch-fleet add <handle> --project <p> --cwd <dir> [--runtime claude|codex|gemini] [--session <tmux>]
                                    [--window <name>] [--pane <%id>] [--cmd "<launch cmd>"] [--no-watcher]
                                    [--no-wait] [--timeout <s>]
                                        onboard one agent: create a tmux window in the project's session
@@ -48,7 +48,13 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import dispatchlib as D  # noqa: E402
 
-RUNTIME_CMD = {"claude": "claude", "codex": "node"}
+RUNTIME_CMD = {"claude": "claude", "codex": "node", "gemini": "agy"}
+# runtime -> default launch command when `add` gets no --cmd (gemini = Google's Antigravity CLI, `agy`,
+# the CLI that serves the Gemini 4 models; it runs as a native binary, so its pane command is "agy")
+RUNTIME_LAUNCH = {"gemini": "agy"}
+# runtime -> the watcher's busy marker (text on screen only while a turn runs). Claude and codex
+# show "esc to interrupt" (the watcher default); agy shows "esc to cancel" (idle: "? for shortcuts").
+RUNTIME_BUSY_MARKER = {"gemini": "esc to cancel"}
 # a pane-less automated sender (e.g. rental-watchdog, run by a systemd unit with its token in an
 # EnvironmentFile): no tmux pane, no watcher, no token in fleet.json; check audits account + project only
 SERVICE_RUNTIME = "service"
@@ -504,7 +510,7 @@ def cmd_add(args):
     opts, pos = parse_args(args, ("--project", "--cwd", "--runtime", "--session", "--window", "--pane", "--cmd", "--timeout"),
                            ("--no-watcher", "--no-wait", "--json"))
     if len(pos) != 1:
-        D.die("usage: dispatch-fleet add <handle> --project <p> --cwd <dir> [--runtime claude|codex] [--session <tmux>] "
+        D.die("usage: dispatch-fleet add <handle> --project <p> --cwd <dir> [--runtime claude|codex|gemini] [--session <tmux>] "
               "[--window <name>] [--pane <%id>] [--cmd <launch cmd>] [--no-watcher] [--no-wait] [--timeout <s>]", 2)
     handle = pos[0]
     if not HANDLE_RE.match(handle) or handle in ("all", "coord-"):
@@ -520,7 +526,7 @@ def cmd_add(args):
         D.die("unknown project %s — first: dispatch-fleet project add %s --dir <coordination_dir> --session <tmux> --coordinator <handle>" % (project, project))
     runtime = opts.get("runtime") or "claude"
     if runtime not in RUNTIME_CMD:
-        D.die("--runtime must be claude|codex", 2)
+        D.die("--runtime must be one of %s" % "|".join(sorted(RUNTIME_CMD)), 2)
     expect = RUNTIME_CMD[runtime]
     panes = tmux_panes()
     handles = fleet.setdefault("handles", {})
@@ -592,7 +598,7 @@ def cmd_add(args):
     if cur.get("cmd") == expect:
         print("pane %s already runs %s — not relaunching" % (pane, expect))
     else:
-        launch = opts.get("cmd") or runtime
+        launch = opts.get("cmd") or RUNTIME_LAUNCH.get(runtime, runtime)
         if cur.get("cmd") not in ("bash", "zsh", "sh", "fish", None):
             D.die("pane %s is running %s, not a shell — stop it or pass another --pane" % (pane, cur.get("cmd")))
         sh(["tmux", "send-keys", "-t", pane, "cd %s && %s" % (shlex.quote(cwd), launch), "Enter"])
@@ -669,6 +675,9 @@ def cmd_watchers(restart, only):
             "DISPATCH_MIN_WAKE_PRIORITY": os.environ.get("DISPATCH_MIN_WAKE_PRIORITY", "medium"),
             "DISPATCH_FLEET": FLEET_PATH,
         })
+        marker = RUNTIME_BUSY_MARKER.get(ent.get("runtime") or "")
+        if marker and not os.environ.get("DISPATCH_BUSY_MARKER"):
+            env["DISPATCH_BUSY_MARKER"] = marker
         if fleet.get("tmux_tmpdir") or os.environ.get("TMUX_TMPDIR"):
             env["TMUX_TMPDIR"] = fleet.get("tmux_tmpdir") or os.environ.get("TMUX_TMPDIR")
         if h in existing:

@@ -92,9 +92,6 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_messages_inbox
     ON messages (to_user, delivered_at);
-  -- threadFor walks re / task_id; without these each step scanned the whole table (2026-11-02)
-  CREATE INDEX IF NOT EXISTS idx_messages_re ON messages (re);
-  CREATE INDEX IF NOT EXISTS idx_messages_task ON messages (task_id);
 
   -- Per-recipient read set (dispatch v2 P1). The users.last_message_seen_at
   -- cursor alone forced /msg/recv to drain the WHOLE backlog in one go
@@ -186,6 +183,13 @@ migrateColumn("messages", "force", "force INTEGER NOT NULL DEFAULT 0");
 // agent (Stop block / immediate injection). While it is in the future the
 // watcher must not type and the Wait waiter must not rewake for it.
 migrateColumn("messages", "handling_until", "handling_until TEXT");
+// threadFor walks re / task_id; without these each step scanned the whole table (2026-11-02).
+// Created here, AFTER the migrations above add re / task_id: in the CREATE block a fresh DB
+// has neither column yet and startup failed with "no such column: re" (T-20261214-16).
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_messages_re ON messages (re);
+  CREATE INDEX IF NOT EXISTS idx_messages_task ON messages (task_id);
+`);
 // tasks: ack tracking + documents + the message thread that spawned it
 migrateColumn("tasks", "ack_required", "ack_required INTEGER NOT NULL DEFAULT 0");
 migrateColumn("tasks", "acked_at", "acked_at TEXT");

@@ -24,6 +24,7 @@ Every server call has a ≤2s timeout; if the server is down we exit 0 silently.
 """
 import json
 import os
+import signal
 import sys
 import time
 
@@ -280,14 +281,29 @@ def _waiter_pid_path(handle, session_id):
     return os.path.join(STATE_DIR, "%s-%s.wait.pid" % (handle, (session_id or "nosession")[:36]))
 
 
-def _kill_waiter(handle, session_id):
+def _read_waiter_pid(handle, session_id):
     try:
         with open(_waiter_pid_path(handle, session_id)) as f:
-            pid = int(f.read().strip() or 0)
-        if pid and pid != os.getpid():
-            os.kill(pid, 15)
+            return int(f.read().strip() or 0)
     except (OSError, ValueError):
-        pass
+        return 0
+
+
+def _kill_waiter(handle, session_id, retire=True):
+    """SIGTERM the session's waiter. With retire=True the pid file is removed
+    FIRST, so the waiter's SIGTERM handler sees it was retired on purpose and
+    exits 0 (no "Stop hook failed" line in the pane)."""
+    pid = _read_waiter_pid(handle, session_id)
+    if retire:
+        try:
+            os.remove(_waiter_pid_path(handle, session_id))
+        except OSError:
+            pass
+    if pid and pid != os.getpid():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
 
 
 def wait_loop(tok, handle, session_id):
@@ -295,18 +311,42 @@ def wait_loop(tok, handle, session_id):
     total = float(os.environ.get("DISPATCH_WAIT_TOTAL_S", "600"))
     min_pri = os.environ.get("DISPATCH_WAIT_PRIORITY", "medium")
     log = os.path.join(STATE_DIR, "wait.log")
-    _kill_waiter(handle, session_id)
-    try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        with open(_waiter_pid_path(handle, session_id), "w") as f:
-            f.write(str(os.getpid()))
-    except OSError:
-        pass
 
     def logln(msg):
         try:
             with open(log, "a") as f:
                 f.write("%s %s %s pid=%d %s\n" % (time.strftime("%H:%M:%S"), handle, (session_id or "-")[:8], os.getpid(), msg))
+        except OSError:
+            pass
+
+    me = os.getpid()
+
+    def on_term(signum, frame):
+        # Retired on purpose (a newer waiter took the pid file, or SessionEnd
+        # removed it): a normal end, exit 0 so Claude Code does not print
+        # "Stop hook failed / Terminated". Any other SIGTERM is unexpected and
+        # keeps the default 128+15, so a real kill still shows in the pane.
+        if _read_waiter_pid(handle, session_id) != me:
+            logln("replaced -> exit 0")
+            os._exit(0)
+        logln("SIGTERM while still the current waiter -> exit 143")
+        os._exit(128 + signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, on_term)
+    # Take the pid file BEFORE signalling the old waiter, so when its handler
+    # runs it already sees a different pid there.
+    old = _read_waiter_pid(handle, session_id)
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = _waiter_pid_path(handle, session_id) + ".tmp%d" % me
+        with open(tmp, "w") as f:
+            f.write(str(me))
+        os.replace(tmp, _waiter_pid_path(handle, session_id))
+    except OSError:
+        pass
+    if old and old != me:
+        try:
+            os.kill(old, signal.SIGTERM)
         except OSError:
             pass
     logln("wait start total=%ss min=%s" % (total, min_pri))

@@ -139,6 +139,7 @@
     <div class="logo"><div class="logo-icon">D</div><h1>dispatch <span>/ 指揮面板</span></h1></div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
       <select id="project" class="live" title="專案切換：inbox / 任務板 / 待決定 / Fleet 只顯示該專案（記在這個瀏覽器）" style="cursor:pointer"><option value="all">專案：全部</option></select>
+      <a class="live" id="dlink" href="/decisions" style="text-decoration:none;color:var(--text)" title="待你決定：coord 整理的決策項目">待你決定 <b id="dlink-n">—</b></a>
       <div class="live" id="live"><span class="dot"></span><span id="live-text">連線中…</span></div>
       <div class="live" id="me">—</div>
     </div>
@@ -318,7 +319,8 @@ function renderDecisions(){
   el.innerHTML=state.decisions.map(m=>`<div class="decision" data-id="${esc(m.id)}"><div class="who" style="font-family:var(--mono);font-size:12px;color:var(--text-dim)"><b style="color:var(--text)">${esc(m.from_user)}</b> → ${esc(m.to_user||'all')} · ${esc(m.created_at_display)} · ${esc(m.id)} ${msgTags(m)}</div><div class="body">${esc(m.body)}</div>${(m.attachments||[]).map(a=>`<div class="dim" style="font-family:var(--mono);font-size:11px">📎 ${esc(a.path||a)}</div>`).join('')}<div class="actions"><input placeholder="附註（選填）" data-note><select data-pri><option>high</option><option>immediate</option><option>medium</option></select><button class="btn go" data-go>GO</button><button class="btn nogo" data-nogo>NO-GO</button></div></div>`).join('');
   el.querySelectorAll('.decision').forEach(card=>{const id=card.dataset.id;const send=async(dec)=>{const btns=card.querySelectorAll('button');btns.forEach(b=>b.disabled=true);try{const r=await j(`${API}/decide`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({re:id,decision:dec,note:card.querySelector('[data-note]').value,priority:card.querySelector('[data-pri]').value})});toast(`${dec} 已送出 (${r.id}) from=${ME}`);await Promise.all([loadDecisions(),loadMessages()]);}catch(e){toast(e.message,true);btns.forEach(b=>b.disabled=false);}};card.querySelector('[data-go]').addEventListener('click',()=>send('GO'));card.querySelector('[data-nogo]').addEventListener('click',()=>send('NO-GO'));});
 }
-async function loadDecisions(){state.decisions=(await j(`${API}/decisions${pq()}`)).requests;renderDecisions();}
+async function loadDecisionItems(){try{const d=await j(`${API}/decision-items`);$('dlink-n').textContent=d.open+(d.urgent?` · 急 ${d.urgent}`:'');$('dlink').style.borderColor=d.urgent?'var(--red)':(d.open?'var(--amber)':'');}catch(e){}}
+async function loadDecisions(){loadDecisionItems();state.decisions=(await j(`${API}/decisions${pq()}`)).requests;renderDecisions();}
 
 function renderFleet(){
   const f=state.fleet;if(!f)return;const rows=f.rows||[];const problems=rows.filter(r=>r.verdict!=='ok').length;

@@ -68,6 +68,7 @@ import {
   projectSummary,
 } from "./store.js";
 import { writeTaskMirror, TASKS_DIR, tasksDirForProject } from "./mirror.js";
+import { mountDecisions } from "./decisions.js";
 import { execFile } from "child_process";
 import { readFileSync as readFileSyncFs } from "fs";
 import { homedir } from "os";
@@ -1718,6 +1719,9 @@ import { fileURLToPath } from "url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const dashboardHtml = readFileSync(join(__dirname, "dashboard.html"), "utf-8");
 const loginHtml = readFileSync(join(__dirname, "login.html"), "utf-8");
+
+// "Decisions needed" page + curator CLI API + Telegram notice (src/decisions.js)
+mountDecisions(app, { db, requireJwt, httpIdentity, handleSend, listProjects, getSetting, projectOf, srcDir: __dirname });
 
 app.get("/login", (req, res) => {
   res.type("html").send(loginHtml);

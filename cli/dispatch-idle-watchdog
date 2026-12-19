@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Idle-with-unread watchdog: the backstop for a seat that sits idle while dispatch mail waits.
+
+The watcher (dispatch-watch.js) and the hooks are the normal wake paths. When both fail, a seat can
+sit idle for hours with medium+ mail unread (2026-12-18: 3 h). This check looks at every fleet.json
+seat on this host that has a tmux pane and:
+
+  1. peeks its unread mail at medium+ (never marks anything read; messages a hook is handling are
+     skipped). Nothing older than --min-age (default 600 s): nothing to do.
+  2. checks the pane: alive, running the seat's runtime, no human typing in the last 30 s, no busy
+     marker on screen in two captures 2 s apart, empty composer. A busy pane is left alone: a seat
+     mid-turn reads its mail at the end of the turn.
+  3. types ONE poke into the idle pane (once per oldest unread message), and sends coord ONE info
+     message (low priority: it never wakes coord).
+  4. still unread --min-age after the poke and the pane idle again, or the pane could not be poked
+     for --min-age (agent not running, composer not empty): ONE medium message to coord.
+
+  dispatch-idle-watchdog [--once] [--dry-run] [--min-age S] [--only H ...] [--notify H] [--state FILE]
+                         [--sender-token-file F] [--interval S] [--verbose]
+
+Sends as $DISPATCH_TOKEN/$DISPATCH_HANDLE, or as the token in --sender-token-file. Every message
+names the seat and the message ids; nothing is sent with --dry-run. Exit 0 always in --once mode
+unless the arguments are wrong (a run must never break its caller's loop).
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone, timedelta
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import dispatchlib as D  # noqa: E402
+
+RUNTIME_CMD = {"claude": "claude", "codex": "node", "gemini": "agy"}
+BUSY = {
+    "claude": [re.compile(r"esc to interrupt")],
+    "codex": [re.compile(r"esc to interrupt"), re.compile(r"\bWorking \(")],
+    "gemini": [re.compile(r"esc to cancel")],
+}
+PLACEHOLDERS = ("Write tests for @filename", "Ask Codex to do anything")
+HUMAN_IDLE_S = int(os.environ.get("IDLE_WATCHDOG_HUMAN_IDLE_S", "30"))
+TMUX = os.environ.get("DISPATCH_TMUX", "tmux")
+SEND = os.path.join(os.path.dirname(os.path.realpath(__file__)), "dispatch-send")
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S ") + "idle-watchdog: " + msg, flush=True)
+
+
+def tmux(*a):
+    r = subprocess.run([TMUX, *a], capture_output=True, text=True, timeout=10)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "").strip()[:200] or "tmux rc=%d" % r.returncode)
+    return r.stdout
+
+
+def parse_ts(s):
+    """Server display time ("YYYY-MM-DD HH:MM:SS+08", "+08:00", "Z" or none = UTC) -> epoch seconds."""
+    m = re.match(r"(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.\d+)?\s*(Z|[+-]\d\d(?::?\d\d)?)?$", str(s or "").strip())
+    if not m:
+        return None
+    t = datetime.strptime(m.group(1) + " " + m.group(2), "%Y-%m-%d %H:%M:%S")
+    off = m.group(3) or "Z"
+    if off == "Z":
+        tz = timezone.utc
+    else:
+        sign = -1 if off[0] == "-" else 1
+        digits = off[1:].replace(":", "")
+        tz = timezone(sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:4] or 0)))
+    return t.replace(tzinfo=tz).timestamp()
+
+
+def composer_residue(capture_e):
+    """Text left in the composer, from a `capture-pane -e` capture ('' = empty). Dim (SGR 2) text is a
+    placeholder hint, never typed input. Same rule as dispatch-watch.js composerResidue()."""
+    for raw in reversed(capture_e.split("\n")):
+        undimmed = re.sub(r"\x1b\[2m.*?\x1b\[0m", "", raw)
+        plain = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", undimmed)
+        m = re.search(r"[\u276f\u203a>][ \u00a0]?(.*)$", plain)
+        if not m:
+            continue
+        rest = re.sub(r"[\u2500-\u257f]", "", m.group(1)).replace("\u00a0", " ").strip()
+        if not rest or any(rest.startswith(p) for p in PLACEHOLDERS):
+            return ""
+        return rest
+    return ""
+
+
+def pane_state(pane, runtime):
+    """('idle', '') | ('busy', why) | ('wait', why) | ('blocked', why). 'blocked' = cannot poke
+    (counts toward the escalation); 'wait' = transient (a human is typing)."""
+    try:
+        out = tmux("display", "-p", "-t", pane, "#{pane_dead}\t#{pane_current_command}\t#{session_name}\t#{session_activity}")
+    except RuntimeError as e:
+        return "blocked", "pane %s not found (%s)" % (pane, e)
+    dead, cmd, sess, act = (out.rstrip("\n").split("\t") + ["", "", "", ""])[:4]
+    if dead == "1":
+        return "blocked", "pane %s is dead" % pane
+    want = RUNTIME_CMD.get(runtime)
+    if cmd != want:
+        return "blocked", "pane %s runs %r, not %r: agent not running" % (pane, cmd, want)
+    newest = int(act or 0)
+    try:
+        for line in tmux("list-clients", "-F", "#{client_session} #{client_activity}").splitlines():
+            bits = line.split()
+            if len(bits) == 2 and bits[0] == sess:
+                newest = max(newest, int(bits[1] or 0))
+    except (RuntimeError, ValueError):
+        pass
+    if newest and time.time() - newest < HUMAN_IDLE_S:
+        return "wait", "human activity %ds ago" % (time.time() - newest)
+    for i in range(2):
+        try:
+            cap = tmux("capture-pane", "-p", "-t", pane)
+        except RuntimeError as e:
+            return "blocked", "capture-pane failed: %s" % e
+        tail = "\n".join(cap.rstrip("\n").split("\n")[-15:])
+        for rx in BUSY.get(runtime, []):
+            if rx.search(tail):
+                return "busy", "busy marker %r on screen" % rx.pattern
+        if i == 0:
+            time.sleep(2)
+    try:
+        residue = composer_residue(tmux("capture-pane", "-p", "-e", "-t", pane))
+    except RuntimeError as e:
+        return "blocked", "capture-pane -e failed: %s" % e
+    if residue:
+        return "blocked", "composer not empty: %r" % residue[:40]
+    return "idle", ""
+
+
+def poke(pane, runtime, text):
+    tmux("send-keys", "-t", pane, "-l", text)
+    time.sleep(1.0 if runtime == "codex" else 0.3)
+    tmux("send-keys", "-t", pane, "Enter")
+    if runtime != "codex":
+        return True
+    squash = re.sub(r"\s+", "", text)
+    for _ in range(3):           # codex can take a quick Enter as part of a paste: check the line left the composer
+        time.sleep(1.5)
+        cap = re.sub(r"\s+", "", tmux("capture-pane", "-p", "-t", pane))
+        if squash not in cap.split("\u203a")[-1]:
+            return True
+        tmux("send-keys", "-t", pane, "Enter")
+    return False
+
+
+def send(to, body, priority, token, handle, dry):
+    if dry:
+        log("DRY-RUN would send %s -> %s: %s" % (priority, to, body[:160]))
+        return True
+    env = {k: v for k, v in os.environ.items() if k not in ("TMUX_PANE", "TMUX")}
+    env.update({"DISPATCH_TOKEN": token, "DISPATCH_HANDLE": handle})
+    r = subprocess.run([SEND, to, "--type", "info", "--priority", priority, body], env=env,
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        log("send to %s FAILED rc=%d: %s" % (to, r.returncode, (r.stdout + r.stderr).strip()[-200:]))
+        return False
+    return True
+
+
+def unread(token):
+    st, d = D.http("GET", "/msg/recv?peek=1&priority=medium&limit=50&exclude_handling=1", token=token, timeout=10)
+    if st != 200 or not isinstance(d, dict):
+        raise RuntimeError("HTTP %s" % st)
+    return d.get("messages") or []
+
+
+def check(args, state, sender_token, sender):
+    now = time.time()
+    fleet = D.load_fleet() or {}
+    seen = set()
+    for h, ent in sorted((fleet.get("handles") or {}).items()):
+        rt, pane, tok = ent.get("runtime"), str(ent.get("pane") or ""), ent.get("token")
+        if rt not in RUNTIME_CMD or not pane.startswith("%") or not tok or ent.get("host"):
+            continue
+        if args.only and h not in args.only:
+            continue
+        seen.add(h)
+        try:
+            msgs = unread(tok)
+        except (D.DispatchError, RuntimeError) as e:
+            log("%s: unread check failed: %s" % (h, e))
+            continue
+        aged = [(parse_ts(m.get("created_at")), m) for m in msgs]
+        aged = [(t, m) for t, m in aged if t is not None]
+        if not aged:
+            state.pop(h, None)
+            continue
+        t0, oldest = min(aged, key=lambda x: x[0])
+        age = now - t0
+        st = state.get(h) or {}
+        if st.get("key") != oldest["id"]:
+            st = {"key": oldest["id"]}       # a new oldest message: a fresh episode
+        state[h] = st
+        if age < args.min_age:
+            continue
+        n = len(aged)
+        what = "%d unread medium+ message(s), oldest %s from %s, %d min" % (n, oldest["id"], oldest.get("from_user"), age // 60)
+        if st.get("escalated"):
+            continue
+        ps, why = pane_state(pane, rt)
+        if args.verbose:
+            log("%s: %s; pane %s %s%s" % (h, what, pane, ps, (": " + why) if why else ""))
+        if ps == "idle" and not st.get("poked_at"):
+            text = ("Run ~/.dispatch/dispatch-recv: %s waiting (idle-watchdog). Act on them, then report to coord "
+                    "with ~/.dispatch/dispatch-send coord ..." % what)
+            if args.dry_run:
+                log("DRY-RUN would poke %s %s: %s" % (h, pane, what))
+                continue
+            try:
+                ok = poke(pane, rt, text)
+            except RuntimeError as e:
+                log("%s: poke FAILED: %s" % (h, e))
+                continue
+            st["poked_at"] = now
+            log("%s: poked %s (%s)%s" % (h, pane, what, "" if ok else " — line may still sit in the composer"))
+            if args.notify and h != args.notify:
+                send(args.notify, "[IDLE-WATCHDOG] %s sat idle with %s; poked its pane %s once%s. No action needed "
+                     "unless it stays silent." % (h, what, pane, "" if ok else " (codex: the Enter may not have submitted)"),
+                     "low", sender_token, sender, False)
+            continue
+        if ps == "idle" and now - st["poked_at"] >= args.min_age:
+            reason = "still idle %d min after the poke" % ((now - st["poked_at"]) // 60)
+        elif ps == "blocked":
+            st.setdefault("blocked_since", now)
+            st["blocked_why"] = why
+            if now - st["blocked_since"] < args.min_age:
+                continue
+            reason = "could not be poked: %s" % why
+        else:                                 # busy, a human typing, or poked less than --min-age ago
+            if ps != "wait":
+                st.pop("blocked_since", None)
+            continue
+        log("%s: escalating (%s; %s)" % (h, what, reason))
+        if args.dry_run:
+            continue
+        if args.notify and h != args.notify:
+            send(args.notify, "[IDLE-WATCHDOG] %s has %s, and its pane %s %s. Please check the seat." % (h, what, pane, reason),
+                 "medium", sender_token, sender, False)
+        st["escalated"] = now
+    for h in list(state):
+        if h not in seen:
+            del state[h]
+
+
+def load_state(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(path, state):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="idle-with-unread watchdog (see the module docstring)")
+    ap.add_argument("--min-age", type=int, default=int(os.environ.get("IDLE_WATCHDOG_MIN_AGE", "600")))
+    ap.add_argument("--notify", default=os.environ.get("IDLE_WATCHDOG_NOTIFY", "coord"), help="'' = tell nobody")
+    ap.add_argument("--only", nargs="*")
+    ap.add_argument("--state", default=os.path.join(D.CFG, "state", "idle-watchdog.json"))
+    ap.add_argument("--sender-token-file")
+    ap.add_argument("--interval", type=int, default=60)
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--verbose", action="store_true", help="log the decision for every seat with old mail")
+    args = ap.parse_args()
+    sender, token = os.environ.get("DISPATCH_HANDLE", ""), os.environ.get("DISPATCH_TOKEN", "")
+    if args.sender_token_file:
+        token = open(args.sender_token_file).read().strip()
+        sender = sender or "ctx-monitor"
+    if args.notify and not token and not args.dry_run:
+        D.die("no sender token: set DISPATCH_TOKEN or --sender-token-file (or --notify '')", 2)
+    while True:
+        state = {} if args.dry_run else load_state(args.state)
+        try:
+            check(args, state, token, sender)
+        except Exception as e:  # noqa: BLE001 — one bad pass must not end the loop
+            log("pass failed: %r" % e)
+        if not args.dry_run:
+            save_state(args.state, state)
+        if args.once:
+            return 0
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

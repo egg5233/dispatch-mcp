@@ -468,13 +468,30 @@ function presenceBusy(cb) {
       headers: { Authorization: `Bearer ${TOKEN}` }, timeout: 3000 }, (res) => {
       let body = "";
       res.on("data", (c) => (body += c));
-      res.on("end", () => { try { const p = JSON.parse(body); cb(p.fresh && p.state === "busy", p); } catch { cb(false); } });
+      res.on("end", () => {
+        try {
+          const p = JSON.parse(body);
+          // A "busy" older than PRESENCE_TRUST_S is not trusted on its own: the
+          // screen guards below still catch a real long turn ("esc to interrupt"
+          // shows for the whole turn), but a presence that never left busy (no
+          // Stop hook reached the server) must not hold every wake for the
+          // server's 6 h freshness window. One seat, 2026-12-18: 3 h stall.
+          const busy = p.fresh && p.state === "busy";
+          if (busy && p.age_s != null && p.age_s > PRESENCE_TRUST_S) {
+            logBlocked(`presence busy for ${p.age_s}s (> ${PRESENCE_TRUST_S}s) — not trusted alone, checking the screen`);
+            return cb(false, p);
+          }
+          cb(busy, p);
+        } catch { cb(false); }
+      });
     });
     req.on("error", () => cb(false));
     req.on("timeout", () => { req.destroy(); cb(false); });
     req.end();
   } catch { cb(false); }
 }
+
+const PRESENCE_TRUST_S = parseInt(process.env.DISPATCH_PRESENCE_TRUST_S || "900", 10);
 
 let graceChecking = false;
 function maybeWake() {

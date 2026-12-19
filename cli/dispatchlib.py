@@ -7,6 +7,14 @@ Identity resolution (first hit wins):
   1. $DISPATCH_TOKEN (+ optional $DISPATCH_HANDLE)
   2. ~/.dispatch/fleet.json   handles.<h>.pane == $TMUX_PANE
   3. ~/.dispatch/registry.json  [$TMUX_PANE] -> {handle, token}
+  4. no $TMUX_PANE, inside Claude Code: the fleet.json claude handle whose
+     cwd is the session's project dir (longest match, live pane only).
+     A session that Claude Code hosts in its background daemon (a
+     `claude bg-spare` process, e.g. after /clear) runs its hooks and its
+     Bash tool WITHOUT $TMUX_PANE even though a fleet pane shows it; before
+     this step its hooks resolved no identity and silently did nothing
+     (no presence, no Stop block, no wake: one seat stalled 3 h on
+     2026-12-18). Set DISPATCH_NO_CWD_IDENTITY=1 to turn the step off.
 """
 import glob
 import hashlib
@@ -66,7 +74,7 @@ def identity():
         return os.environ.get("DISPATCH_HANDLE", ""), tok
     pane = os.environ.get("TMUX_PANE", "")
     if not pane:
-        return "", ""
+        return identity_by_cwd()
     fleet = load_fleet()
     if fleet and isinstance(fleet.get("handles"), dict):
         for h, ent in fleet["handles"].items():
@@ -74,6 +82,37 @@ def identity():
                 return h, ent["token"]
     ent = load_registry().get(pane) or {}
     return ent.get("handle", ""), ent.get("token", "")
+
+
+def identity_by_cwd():
+    """Step 4 of identity(): (handle, token) of the claude seat whose fleet.json cwd
+    contains this Claude Code session's project dir, or ("", "")."""
+    if os.environ.get("DISPATCH_NO_CWD_IDENTITY") == "1":
+        return "", ""
+    if not (os.environ.get("CLAUDECODE") == "1" or os.environ.get("CLAUDE_PROJECT_DIR")):
+        return "", ""          # not inside Claude Code: never guess
+    try:
+        here = os.path.realpath(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    except OSError:
+        return "", ""
+    fleet = load_fleet() or {}
+    best, best_len, tie = None, -1, False
+    for h, ent in (fleet.get("handles") or {}).items():
+        cwd, tok = ent.get("cwd"), ent.get("token")
+        if ent.get("runtime") != "claude" or not cwd or not tok:
+            continue
+        if not str(ent.get("pane") or "").startswith("%"):
+            continue           # orphan:/service entries have no live seat
+        cwd = os.path.realpath(cwd)
+        if here != cwd and not here.startswith(cwd.rstrip("/") + "/"):
+            continue
+        if len(cwd) > best_len:
+            best, best_len, tie = (h, tok), len(cwd), False
+        elif len(cwd) == best_len:
+            tie = True
+    if best is None or tie:
+        return "", ""          # no seat, or two seats share the dir: refuse to pick
+    return best
 
 
 def http(method, path, body=None, token=None, timeout=10.0):

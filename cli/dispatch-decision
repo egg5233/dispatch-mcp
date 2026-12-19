@@ -24,7 +24,8 @@ item flags:
   --option "K=label|consequence"    or give the key yourself
   --recommend K          the recommended option key
   --rationale R          why that recommendation
-  --default D            what happens if the user does not answer
+  --default D            what happens if the user does not answer: begins with an option key
+  --default-free         --default is NOT one of the options (skips that check)
   --default-at WHEN      when that default applies (free text, e.g. "2026-12-05 09:00 UTC+8")
   --blocked B            what is blocked right now
   --burning B            what is burning money now (e.g. "rented GPU idle, $0.40/h")
@@ -34,9 +35,19 @@ item flags:
   --project P            default: the curator's project
 
 Text flags accept @file to read the value from a file (e.g. --question @/path/q.md).
+
+Lint (create / update / supersede refuse the item, exit 2, and say why; T-20261219-09):
+  * an option label may not begin with an option key, its own or another's ("B", "A.", "(C)",
+    "Option B", "選項 B", ...): on D-20261219-01 option A was labelled "B" and B "A", and the
+    user's answer could not be read;
+  * --recommend must be an existing option key;
+  * --default must begin with an existing option key ("B", "B: keep watching", "B：…");
+    --default-free accepts a default that is not one of the options (e.g. "nothing is rented").
+After a successful create / update / supersede the item is printed as the page shows it.
 """
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -91,6 +102,8 @@ def parse_item(args):
             body["urgent"] = False
         elif a == "--no-notify":
             body["notify"] = False
+        elif a == "--default-free":
+            rest["default-free"] = True
         elif a in ("--json", "--expired", "--all"):
             rest[a[2:]] = True
         else:
@@ -101,6 +114,54 @@ def parse_item(args):
     if ev:
         body["evidence"] = ev
     return body, rest
+
+
+KEY_TOKEN = re.compile(r"^\s*(?:option|opt\.?|choice|選項|方案|選)?\s*[(\[（【]?\s*([A-Za-z])\s*[)\]）】]?\s*(?=$|[.):：、,，;；]|\s+[-–—:：])",
+                       re.IGNORECASE)
+DEFAULT_KEY = re.compile(r"^\s*(?:option|選項|方案)?\s*[(\[（【]?\s*([A-Za-z])\s*[)\]）】]?\s*(?=$|[^A-Za-z0-9])", re.IGNORECASE)
+
+
+def effective_options(opts):
+    """Option keys as the server assigns them: the given key, else A, B, C... by position."""
+    return [dict(o, key=str(o.get("key") or chr(65 + i)).strip().upper()) for i, o in enumerate(opts)]
+
+
+def lint(body, rest, existing=None):
+    """Problems that make a decision item ambiguous on the page; [] = fine."""
+    opts = effective_options(body["options"]) if "options" in body else (existing or {}).get("options") or []
+    keys = [o["key"] for o in opts]
+    errs = []
+    if "options" in body:
+        for o in opts:
+            m = KEY_TOKEN.match(o["label"])
+            if not o["label"]:
+                errs.append("option %s has an empty label" % o["key"])
+            elif m and m.group(1).upper() in keys:
+                k = m.group(1).upper()
+                errs.append("option %s's label %r begins with %s key %s: the page shows it as \"%s. %s\". "
+                            "Write the label without a key." % (o["key"], o["label"], "its own" if k == o["key"] else "option",
+                                                                k, o["key"], o["label"]))
+    rec = body.get("recommend")
+    if rec is not None and keys and str(rec).strip().upper() not in keys:
+        errs.append("--recommend %r is not an option key (%s)" % (rec, ", ".join(keys)))
+    dft = body.get("default_action")
+    if dft is not None and keys and not rest.get("default-free"):
+        m = DEFAULT_KEY.match(dft)
+        if not m or m.group(1).upper() not in keys:
+            errs.append("--default %r does not begin with an option key (%s). Start it with the key (\"B\" or "
+                        "\"B: what happens\"), or pass --default-free if the default is not one of the options."
+                        % (dft[:60], ", ".join(keys)))
+    elif dft is not None and not keys and not rest.get("default-free") and "options" in body:
+        errs.append("--default given but there are no options")
+    return errs
+
+
+def check_or_die(body, rest, existing=None):
+    errs = lint(body, rest, existing)
+    if errs:
+        for e in errs:
+            print("dispatch-decision: " + e, file=sys.stderr)
+        D.die("item refused (%d problem%s); nothing was sent" % (len(errs), "" if len(errs) == 1 else "s"), 2)
 
 
 def call(method, path, body=None):
@@ -163,12 +224,19 @@ def main(argv):
     body, rest = parse_item(args)
     js = rest.pop("json", False)
 
+    rest_lint = dict(rest)
+    rest.pop("default-free", None)
     if cmd == "create":
+        check_or_die(body, rest_lint)
         r = call("POST", "/decision/create", body)
     elif cmd == "update":
         body.pop("notify", None)
+        if any(k in body for k in ("options", "recommend", "default_action")):
+            check_or_die(body, rest_lint, call("GET", "/decision/%s" % did))
         r = call("POST", "/decision/%s/update" % did, body)
     elif cmd == "supersede":
+        if "by" not in rest and any(k in body for k in ("options", "recommend", "default_action")):
+            check_or_die(body, rest_lint, call("GET", "/decision/%s" % did))
         if "by" in rest:
             body["by"] = rest["by"]
         if "note" in rest:
@@ -204,7 +272,14 @@ def main(argv):
         return 0
     if r.get("superseded"):
         print("superseded: " + line(r["superseded"]))
-    print(line(r["decision"]))
+    if cmd in ("create", "update", "supersede") and r.get("decision", {}).get("id") and "by" not in body:
+        # as the page shows it: the full item (options as "KEY. label"), read back from the server
+        try:
+            print(show(call("GET", "/decision/%s" % r["decision"]["id"])))
+        except SystemExit:
+            print(line(r["decision"]))
+    else:
+        print(line(r["decision"]))
     if cmd in ("create", "supersede") and "by" not in body:
         print("telegram: %s" % ("queued" if body.get("notify", True) else "skipped (--no-notify)"))
     return 0
